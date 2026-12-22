@@ -31,6 +31,7 @@
     - [Phase 3.5: Plain JavaScript Client (Before React)](#phase-35-plain-javascript-client-before-react)
     - [Phase 4: React Frontend (Three Paths)](#phase-4-react-frontend-three-paths)
     - [Phase 5: More Tools, SARIF, Docker Isolation, Tool Toggles](#phase-5-more-tools-sarif-docker-isolation-tool-toggles)
+    - [Phase 5.5: GitHub Sign-In and Repo Picker](#phase-55-github-sign-in-and-repo-picker)
     - [Phase 6: AI Triage](#phase-6-ai-triage)
     - [Phase 7: Vulnerability Enrichment (CVE details, CVSS, KEV, EPSS) and Migrations](#phase-7-vulnerability-enrichment-cve-details-cvss-kev-epss-and-migrations)
     - [Phase 8: Standards Mapping (OWASP Top 10, ASVS)](#phase-8-standards-mapping-owasp-top-10-asvs)
@@ -122,6 +123,7 @@ Knowing the syntax is the smaller part of the job. Most of the work is understan
 | **SCA** | Vulnerable dependencies | OSV-Scanner, Trivy, pip-audit, npm audit | 1, 5 |
 | **Secrets** | Leaked credentials in code/history | Gitleaks, TruffleHog | 5 |
 | **IaC / container** | Misconfigurations, image CVEs | Trivy (config + image), Checkov (optional) | 5 |
+| **GitHub integration** | Sign in with GitHub, pick any repo you can access, scan it, see each repo's latest results | GitHub App (OAuth 2.0 device flow), GitHub REST API | 5.5 |
 | **SBOM** | Software bill of materials | Syft (CycloneDX/SPDX), Trivy | 11 |
 | **AI triage** | True/false-positive verdict, justification, fix | Claude API | 6 |
 | **CVE enrichment** | Description, CVSS, references, fixed versions | OSV API, NVD API | 7 |
@@ -132,6 +134,7 @@ Knowing the syntax is the smaller part of the job. Most of the work is understan
 | **Reports** | Per-scan HTML/PDF + JSON/SARIF export | Jinja2, WeasyPrint | 10 |
 | **SLSA / supply chain** | Build-pipeline posture | OpenSSF Scorecard, custom CI config checks | 11 |
 | **DAST** | Scan a running app (authorized targets only) | OWASP ZAP | 12 |
+| **Desktop launcher** | Double-click an icon to start the app and open the dashboard | Launcher script + Windows shortcut (Tauri/Electron desktop app is a stretch goal) | 13 |
 | **AI pentesting** | AI-guided active testing (default off) | Future | 14 |
 
 ### 3.1 Tool Selection Rationale
@@ -169,6 +172,8 @@ flowchart LR
     S[Scheduler<br/>daily] -- fetch --> F[CISA KEV feed<br/>FIRST EPSS<br/>OSV / NVD]
     S --> DB
     API -- render --> R[Reports<br/>HTML / PDF / JSON / SARIF]
+    API -- sign-in (device flow), repo list --> GH[GitHub<br/>OAuth + REST API]
+    W -- clone repo, token in header --> GH
 ```
 
 **Request flow for a scan:**
@@ -202,6 +207,8 @@ flowchart LR
 | Styling | Plain CSS / CSS Modules first | Learn CSS properly | Tailwind (optional) |
 | Reports | Jinja2 + WeasyPrint | Server-side HTML → PDF | — |
 | AI | Claude API (Anthropic Python SDK), structured outputs | Triage verdicts in a fixed JSON schema | — |
+| GitHub integration | GitHub App + OAuth 2.0 device flow, GitHub REST API via `httpx` | Read-only, per-repo access with expiring tokens; no web server needed for sign-in | — |
+| Token storage | OS keyring (`keyring`) | Keeps the GitHub token out of files, code, and the database | Encrypted file on a Docker volume (Phase 13) |
 | Tests | pytest, FastAPI TestClient, Vitest + React Testing Library | Standard for each stack | Playwright (end-to-end) |
 | CI | GitHub Actions | Run tests and the tool on itself | — |
 
@@ -252,6 +259,7 @@ The worker checks these **server-side** before every intrusive run. A check in t
 ### 6.5 Protect the Tool Itself
 - Bind to `127.0.0.1` only until Phase 13 adds authentication.
 - Keep secrets (AI API key, NVD API key) in environment variables or a `.env` that is in `.gitignore`. Never in code, never in the database in plain text, never sent to the frontend.
+- **The GitHub token is the most sensitive thing the tool holds** (it can read your private code). Phase 5.5 lists its rules: never in the database, logs, API responses, frontend, URLs, command-line arguments, or a cloned repo's `.git/config`.
 - **Dogfooding:** once SAST works, scan this tool's own repo every phase.
 
 ---
@@ -262,11 +270,11 @@ This is a starting point for your schema design exercise in Phase 2. Design the 
 
 | Entity | Purpose | Key relationships |
 |---|---|---|
-| `projects` | A codebase you scan (name, source type: local path / git URL / zip) | has many `scans`, `targets`, `asvs_checklist_items` |
+| `projects` | A codebase you scan (name, source type: local path / git URL / zip / GitHub repo; for GitHub repos also the numeric repo ID, full name, default branch, private flag; Phase 5.5) | has many `scans`, `targets`, `asvs_checklist_items` |
 | `targets` | A running URL for DAST (Phase 12) | belongs to `project`; has many `authorizations` |
 | `authorizations` | Scope/permission records (§6.2) | belongs to `target` or `project` |
 | `tools` | Tool registry with toggles (§6.1) | many-to-many with `scans` through `tool_runs` |
-| `scans` | One scan execution (status, started/finished, requested tools) | belongs to `project`; has many `tool_runs`, `findings` |
+| `scans` | One scan execution (status, started/finished, requested tools; Git ref + commit SHA when scanning a repo) | belongs to `project`; has many `tool_runs`, `findings` |
 | `tool_runs` | One tool within one scan (status, exit code, duration, raw output path, error) | belongs to `scan` and `tool` |
 | `findings` | A deduplicated vulnerability (fingerprint, title, severity, location, status...) | belongs to `scan`; has many `finding_sources`, `ai_triage` |
 | `finding_sources` | Which tool(s) reported a finding, with the raw rule ID | belongs to `finding` and `tool_run` |
@@ -864,6 +872,94 @@ frontend/src/
 
 ---
 
+### Phase 5.5: GitHub Sign-In and Repo Picker
+**Goal:** sign the app in to your GitHub account, so you can pick any repo you have access to, scan it, and see each repo's latest results.
+
+**GitHub App vs. OAuth App (and where OAuth fits in).** GitHub has two kinds of integrations that sign you in with **OAuth 2.0**: *OAuth Apps* and *GitHub Apps*. Both give your tool a **user access token** that acts on your behalf. This plan uses a **GitHub App**, which GitHub recommends because:
+- you grant exact permissions (here: read-only), not broad "scopes" like OAuth Apps' `repo`, which allows writing to every repo you can access
+- you choose which repos it can see (all, or only selected ones)
+- its user tokens **expire** and are renewed with a refresh token
+
+A *fine-grained personal access token* pasted into Settings is a fallback if you want to scan GitHub repos before sign-in works. Treat it the same way as the sign-in token.
+
+**Register the GitHub App** (GitHub → Settings → Developer settings → GitHub Apps → New GitHub App)
+- **Enable Device Flow.** **Expire user authorization tokens:** on. **Webhook:** off (uncheck *Active*).
+- **Repository permissions:** *Contents: Read-only* and *Metadata: Read-only*. Nothing else for now. Phase 11 may add more, read-only only.
+- **Install** the app on your account and choose *All repositories* or *Only select repositories*. A user token only sees repos where the app is installed **and** you have access. For an organization's repos, an org owner must approve the install.
+- Note the **client ID** (public) and generate a **client secret** (secret; see *Token lifecycle* below).
+
+**How sign-in works: the OAuth 2.0 device flow.** This flow is built for apps that run on your own machine and have no public web address for GitHub to redirect back to ([RFC 8628](https://datatracker.ietf.org/doc/html/rfc8628)).
+1. The backend sends `POST https://github.com/login/device/code` with your client ID. It gets back a `device_code` (kept on the backend), a short `user_code`, a `verification_uri`, an `interval`, and an expiry.
+2. The dashboard shows the `user_code` and a link to `https://github.com/login/device`. You enter the code on GitHub and approve.
+3. Meanwhile, the backend polls `POST https://github.com/login/oauth/access_token` (client ID, `device_code`, `grant_type=urn:ietf:params:oauth:grant-type:device_code`), **no faster than `interval`**. Handle each response: `authorization_pending` (keep waiting), `slow_down` (add 5 seconds to the interval), `expired_token` (start over), `access_denied` (you cancelled).
+4. On success it gets an **access token** (expires after 8 hours) and a **refresh token** (expires after about 6 months), with their lifetimes.
+
+**Token lifecycle**
+- **Store** both tokens and their expiry times behind a small `TokenStore` interface. Start with the OS keyring (`keyring`: Windows Credential Manager on Windows, Secret Service on Linux). In Phase 13 the backend moves into Docker, where there's no OS keyring, so you swap in an encrypted file on a named volume (Fernet from `cryptography`), with the key passed in as a Docker secret. Because of the interface, that swap changes no other code.
+- **Refresh:** before each GitHub call, if the access token expires within 5 minutes, send the refresh token to the same `access_token` endpoint (`grant_type=refresh_token`). **Each refresh returns a new refresh token, and the old one stops working.** Save the new pair in one write, so a crash halfway through can't leave you with an old refresh token that no longer works.
+- **Client secret:** the device-flow sign-in doesn't need it, but GitHub's docs currently require it to refresh tokens. Since this is your own app running on your own machine, store it like the other secrets (environment variable or Docker secret). Never put it in code, the database, or the frontend. If GitHub drops this requirement, remove it.
+- **Failures:** a `401` from GitHub → try one refresh. If that fails (refresh token expired or the app was revoked on GitHub), mark yourself signed out and ask you to sign in again. Never crash.
+- **Sign out:** revoke the token with GitHub (`DELETE /applications/{client_id}/token`, which authenticates with your client ID and secret), then delete it locally.
+- **Never** put the token in the database, logs, API responses, the frontend, URLs, command-line arguments, or a cloned repo's `.git/config`. The frontend only ever sees `{signed_in, login, avatar_url}`.
+
+**Learn**
+- OAuth 2.0 vocabulary: client, authorization server, access token, refresh token, scopes vs. permissions
+- The device flow, and why it suits local apps
+- GitHub App vs. OAuth App vs. personal access token
+- Calling a REST API with authentication: pagination (`Link` header), rate limits (`x-ratelimit-remaining`, `retry-after`), timeouts
+- Why a local web app holding a credential needs CSRF and DNS-rebinding protection
+
+**Build**
+- A `github/` package:
+  - `auth.py`: device flow, refresh, revoke
+  - `token_store.py`: the `TokenStore` interface plus the keyring implementation
+  - `client.py`: GitHub REST calls with `httpx`. Send the `Accept: application/vnd.github+json` and `X-GitHub-Api-Version` headers, set timeouts, and back off on rate limits
+  - `clone.py`: cloning (see below)
+- **Repo list:** `GET /user/installations`, then `GET /user/installations/{id}/repositories` for each one, following pagination. Cache the list for a few minutes and add a *Refresh* button.
+- **Link repos to projects:** a GitHub repo becomes a `project` (§7), keyed by GitHub's **numeric repo ID**, which stays the same if the repo is renamed. Store the full name, default branch, and private flag. Each `scan` records the Git ref and **commit SHA** it scanned. Update `schema.sql` (Alembic arrives in Phase 7).
+- **Clone safely**, with `subprocess.run` and an argument list, into a temporary workspace:
+  - Pass the token through environment variables, not in the URL (which saves it into `.git/config`) or in the arguments (which other processes can see): `GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=http.extraHeader`, `GIT_CONFIG_VALUE_0=Authorization: Basic <base64("x-access-token:" + token)>`. Also set `GIT_TERMINAL_PROMPT=0`, so Git fails instead of waiting for a password. These variables need Git 2.31 or newer. See [git-config environment variables](https://git-scm.com/docs/git-config#ENVIRONMENT), and check GitHub's docs on authenticating Git with tokens for the right username to pair with the token.
+  - Do a full clone when secrets scanning is on (Gitleaks scans history); otherwise `--depth 1`. Enforce a size limit **before** cloning: the repo data from the API includes a `size` field (in KB).
+  - Record the commit SHA (`git rev-parse HEAD`), mount the workspace **read-only** into the scanner containers (Phase 5), and **delete it afterwards, whether the scan succeeds or fails** (`try/finally`).
+- **Latest results per repo:** a query that returns each project's most recent finished scan (a window function, or a `MAX(finished_at)` subquery). Keep all older scans, because they power "new vs. fixed" (Phase 9).
+- **Ownership check:** the picker may list repos you can access but don't own (an employer's or a friend's). Authorization records (§6.2) aren't built until Phase 12, so until then **refuse to scan any repo whose owner isn't your GitHub login**, and show why in the UI. After Phase 12, allow those repos once they have a valid authorization record, which also controls whether their code may be sent to AI triage (§1 *Usage Policy*).
+- **Never trust the repo ID from the browser:** before cloning, check that `repo_id` is in the list GitHub returned for your token.
+- **Protect the local API**, now that it holds a credential that can read your private code. Reject state-changing requests whose `Origin` header isn't your dashboard's origin (stops a malicious website from triggering scans through your browser). Reject requests whose `Host` header isn't one of your own local addresses: `127.0.0.1` or `localhost` on the API port or the dashboard port (the Vite proxy forwards the dashboard's). This stops DNS rebinding.
+
+**API endpoints (suggested)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/github/device` | Start sign-in → `user_code`, `verification_uri`, expiry. The backend polls GitHub in the background |
+| GET | `/api/github/device/status` | `pending` / `signed_in` / `expired` / `denied` (the dashboard polls this) |
+| GET | `/api/github/me` | Signed-in status, login, avatar (never the token) |
+| POST | `/api/github/signout` | Revoke and delete the token |
+| GET | `/api/github/repos` | Accessible repos, each with its linked project and latest scan summary |
+| POST | `/api/github/repos/{repo_id}/scans` | Link or create the project, clone, scan → **202** + scan ID |
+
+**Frontend**
+- A **Sign in with GitHub** button that opens a dialog with the code (and a copy button), the GitHub link, and "Waiting for approval…", plus the success, expired, and denied states
+- An account menu (avatar, login, sign out)
+- A **Repos** page: a searchable table of your repos with a private badge, default branch, last-scanned time, severity counts from the latest scan, and a *Scan now* button. Clicking a repo opens its latest results.
+
+**Resources:** [GitHub: Deciding when to build a GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/deciding-when-to-build-a-github-app), [Generating a user access token for a GitHub App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app) (device flow section), [Refreshing user access tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens), [Building a CLI with a GitHub App](https://docs.github.com/en/apps/creating-github-apps/writing-code-for-a-github-app/building-a-cli-with-a-github-app) (a device-flow walkthrough), [Best practices for creating a GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/best-practices-for-creating-a-github-app), [GitHub REST API: getting started](https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api), [RFC 8628: OAuth 2.0 Device Authorization Grant](https://datatracker.ietf.org/doc/html/rfc8628), [OWASP OAuth 2.0 Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/OAuth2_Cheat_Sheet.html), [OWASP CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html), [`keyring`](https://pypi.org/project/keyring/), [`httpx`](https://www.python-httpx.org/)
+
+**Done when**
+- [ ] You can sign in from the dashboard with the device flow, and it shows your GitHub login.
+- [ ] The token appears nowhere in the browser (DevTools Network responses, local storage), logs, the database, or a cloned repo's `.git/config`.
+- [ ] The repo picker lists exactly the repos the app is installed on. Switching between repos and scanning works, including for a private repo.
+- [ ] Each repo shows its latest results and last-scanned time, and older scans are kept.
+- [ ] Setting the stored expiry time into the past triggers a refresh, and the new refresh token is saved. Revoking the app on GitHub makes the dashboard show "signed out" without crashing.
+- [ ] Signing out revokes the token on GitHub (check GitHub → Settings → Applications) and deletes it locally.
+- [ ] Temporary clones are deleted after both successful and failed scans.
+- [ ] A state-changing request with a foreign `Origin` header is rejected with **403**.
+- [ ] Scanning a repo you don't own is refused, with a clear message.
+- [ ] A scan request with a repo ID that isn't in your repo list is rejected.
+
+**Stretch:** "rescan when the branch changes": compare the latest commit SHA (`GET /repos/{owner}/{repo}/commits/{branch}`) with the last scanned one, and show a *New commits since last scan* badge.
+
+---
+
 ### Phase 6: AI Triage
 **Goal:** AI-assisted true/false-positive triage with justification and fix guidance, built safely.
 
@@ -971,7 +1067,7 @@ frontend/src/
 
 **Frontend:** a dashboard page with severity/category charts (Recharts), a KEV hits card, the **Top 20 to fix** table with explanations, and a new-vs-fixed trend chart.
 
-**Resources:** Recharts docs, SQL `GROUP BY` (SQLBolt lessons 10–12)
+**Resources:** Recharts docs, SQL `GROUP BY` (§10.0 exercise S1; [CS50 SQL](https://cs50.harvard.edu/sql/) lecture 1, "Relating", the section on groups)
 
 **Done when**
 - [ ] The Top 20 lists KEV items first, with a readable explanation for each.
@@ -1014,7 +1110,7 @@ frontend/src/
 - SBOM formats (CycloneDX, SPDX)
 
 **Build**
-- Run **OpenSSF Scorecard** against GitHub repos (needs a GitHub token. Store it like other secrets).
+- Run **OpenSSF Scorecard** against GitHub repos. It needs a GitHub token: reuse your Phase 5.5 sign-in token, and add any extra **read-only** permissions Scorecard needs to your GitHub App.
 - Your own CI config checks (parse YAML in `.github/workflows/`):
   - Third-party actions pinned to a full commit SHA
   - A least-privilege `permissions:` block
@@ -1073,7 +1169,16 @@ frontend/src/
 - Structured logging (no secrets, no full code in logs), error tracking
 - Security headers and a Content Security Policy for the frontend
 - Rate limiting on expensive endpoints (scan start, AI triage)
-- Dockerize the app itself (`docker compose up` runs API + worker + Redis + Postgres + frontend), with named volumes for Postgres data and saved reports, plus a simple backup/restore (`pg_dump`)
+- Dockerize the app itself (`docker compose up` runs API + worker + Redis + Postgres + frontend), with named volumes for Postgres data and saved reports, plus a simple backup/restore (`pg_dump`). Give each service `restart: unless-stopped`, so the app comes back after a reboot.
+- Switch the GitHub `TokenStore` (Phase 5.5) to the encrypted-file implementation, because the containers have no OS keyring.
+- **Desktop launcher:** a Windows shortcut with the app's icon that runs a script in `launcher/` (PowerShell). The script:
+  1. checks Docker with `docker info`, and starts Docker Desktop if it isn't running
+  2. waits until Docker is ready (with a timeout and a friendly message, including when Docker isn't installed)
+  3. runs `docker compose up -d`
+  4. waits until `GET /health` returns 200
+  5. opens the dashboard in your browser at `http://127.0.0.1:<port>`
+
+  Add a second *Stop* shortcut (`docker compose stop`). Optionally, turn on Docker Desktop's *Start when you sign in* setting, and cap WSL2's memory in `.wslconfig` so the app doesn't take too much RAM.
 - Documentation: README, architecture diagram, API docs, user guide
 - **Agent review pass:** have AI reviewers / agents analyze the codebase for correctness, security, and maintainability. Compare their suggestions to your `LEARNING.md` notes: what did you miss, and why?
 
@@ -1083,6 +1188,10 @@ frontend/src/
 - [ ] CI is green and the tool's own scan of itself has no unaddressed high/critical findings.
 - [ ] A fresh clone + `docker compose up` gives a working app.
 - [ ] Scan history survives `docker compose down` and `up`.
+- [ ] After a fresh reboot, double-clicking the desktop icon opens a working dashboard. Clicking it again while the app is running just opens the browser.
+- [ ] You stay signed in to GitHub after the app restarts.
+
+**Stretch (future): a real desktop app.** Wrap the dashboard in [Tauri](https://tauri.app/) or [Electron](https://www.electronjs.org/docs/latest/) so it has its own window, icon, and installer, and starts and stops the containers itself. It still needs Docker Desktop installed. Later steps would be code-signing the installer (so Windows doesn't warn about it) and auto-updates.
 
 ---
 
@@ -1151,6 +1260,7 @@ appsec-hub/
 │   │   ├── runner/             # scan orchestration, docker execution, worker
 │   │   ├── enrichment/         # osv.py, nvd.py, kev.py, epss.py, cvss.py
 │   │   ├── mapping/            # owasp_top10.py, asvs.py
+│   │   ├── github/             # auth.py (device flow), token_store.py, client.py, clone.py (Phase 5.5)
 │   │   ├── triage/             # AI triage service + prompt + output schema
 │   │   ├── prioritization/
 │   │   ├── reports/            # templates/ + renderers
@@ -1159,6 +1269,7 @@ appsec-hub/
 │   └── tests/
 │       ├── fixtures/           # saved sample tool outputs
 │       └── test_*.py
+├── launcher/                   # Phase 13: start/stop scripts + icon for the desktop shortcut
 ├── scratch/                    # §10.0 Foundations exercises (python/, sql/, js/, docker/)
 ├── frontend-vanilla/           # Phase 3.5 plain JS client (throwaway)
 └── frontend/
@@ -1186,11 +1297,13 @@ Rough estimates for evenings/weekends at a beginner–intermediate level. Expect
 | Environment + research | 0 + §10 reading (ongoing) | 1–2 weeks |
 | **MVP** (CLI → DB → API → plain JS → React UI) | 1–4 (incl. 3.5) | 5–7 weekends |
 | Multi-tool + AI triage | 5–6 | 3–4 weekends |
+| GitHub sign-in + repo picker | 5.5 | 2–3 weekends |
 | Enrichment + standards + prioritization | 7–9 | 4–5 weekends |
 | Reports | 10 | 1–2 weekends |
 | Supply chain + DAST | 11–12 | 3–4 weekends |
-| Hardening (with agents) | 13 | 2–3 weekends |
+| Hardening (with agents) + desktop launcher | 13 | 2–3 weekends |
 | AI pentesting | 14 | Future |
+| Desktop app (Tauri/Electron) | Stretch | Future |
 
 ### Checklist
 - [ ] §10.0 Foundations: Python exercises P1–P7
@@ -1206,6 +1319,7 @@ Rough estimates for evenings/weekends at a beginner–intermediate level. Expect
 - [ ] Phase 4: React frontend (Path: ___ )
 - [ ] **MVP complete**
 - [ ] Phase 5: More tools, SARIF, Docker, toggles
+- [ ] Phase 5.5: GitHub sign-in + repo picker
 - [ ] Phase 6: AI triage
 - [ ] Phase 7: Enrichment (CVE/CVSS/KEV/EPSS) + migrations
 - [ ] Phase 8: OWASP Top 10 + ASVS mapping
@@ -1213,8 +1327,9 @@ Rough estimates for evenings/weekends at a beginner–intermediate level. Expect
 - [ ] Phase 10: Reports
 - [ ] Phase 11: Supply chain / SLSA
 - [ ] Phase 12: DAST
-- [ ] Phase 13: Hardening + agent review
+- [ ] Phase 13: Hardening + agent review + desktop launcher
 - [ ] Phase 14: AI-assisted pentesting (future)
+- [ ] Stretch: desktop app (Tauri/Electron)
 - [ ] Offensive track: PortSwigger Academy core topics
 - [ ] Offensive track: Juice Shop challenges
 
@@ -1239,6 +1354,9 @@ Record each decision with the date and reasoning.
 | Import Dependabot alerts | Yes, as an extra SCA source for GitHub-hosted projects · No | Stretch (optional) | 2026-12-15: OSV-Scanner already includes GitHub Advisory data; importing alerts mainly adds practice with the GitHub API and deduplication |
 | TruffleHog secret verification | Off by default · On | **Off by default** | 2026-12-15: verification sends credentials to third parties; only allowed with an authorization record (§6.2) |
 | Scanner image pinning | Tag · Digest | **Digest** | 2026-12-15: after the March 2026 Trivy tag-hijack incident (§3.1) |
+| GitHub integration | GitHub App · OAuth App · fine-grained personal access token | **GitHub App with the OAuth device flow** | 2026-12-22: read-only per-repo permissions, you choose which repos it sees, tokens expire; the device flow needs no web server (Phase 5.5). A fine-grained token is the fallback |
+| GitHub token storage | OS keyring · encrypted file · database | **OS keyring, then an encrypted file in Docker** | 2026-12-22: behind a `TokenStore` interface so the Phase 13 switch changes one file. Never in the database |
+| Desktop packaging | Launcher script + shortcut · Tauri · Electron | **Launcher script + shortcut (Phase 13)** | 2026-12-22: Tauri/Electron desktop app is a future stretch goal |
 
 ---
 
@@ -1258,6 +1376,10 @@ Record each decision with the date and reasoning.
 - **OWASP Top 10:** awareness list of the most critical web application security risk categories.
 - **ASVS:** OWASP Application Security Verification Standard. A detailed list of security requirements in three levels.
 - **SLSA:** Supply-chain Levels for Software Artifacts. A framework for build integrity and provenance.
+- **OAuth 2.0:** the standard way for an app to get limited access to your account on another service without knowing your password. The service gives the app a token instead.
+- **Device flow:** an OAuth 2.0 sign-in for apps without a browser redirect: the app shows a short code, and you enter it on the service's website to approve.
+- **GitHub App:** GitHub's recommended kind of integration, with fine-grained permissions, per-repo installation, and expiring user tokens.
+- **Access token / refresh token:** the access token is the short-lived key the app sends with each request. The refresh token is a longer-lived key used only to get a new access token when the old one expires.
 - **Fingerprint:** a stable hash identifying "the same finding" across tools and scans.
 - **Intrusive tool:** a tool that sends traffic to or interacts with a running system. Requires authorization.
 - **Prompt injection:** input crafted to make an AI model follow attacker instructions instead of yours.
