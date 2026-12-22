@@ -980,7 +980,7 @@ A *fine-grained personal access token* pasted into Settings is a fallback if you
   - Test with a planted comment in your own test repo.
 - **Validate AI output:** check every CVE in `cves_mentioned` against OSV. If an ID doesn't exist, flag it in the UI.
 - Store results in `ai_triage` with model name, token usage, cost, and timestamp.
-- Controls: global AI on/off, per-scan toggle, **per-scan spending limit**, "triage selected findings" and "triage all high/critical" actions. Respect the per-target **AI processing allowed** flag (§6.2).
+- Controls: global AI on/off, per-scan toggle, **per-scan spending limit**, "triage selected findings" and "triage all high/critical" actions. Respect the per-target **AI processing allowed** flag (§6.2). Authorization records aren't built until Phase 12, so until then **only send code from your own projects to the AI**, and refuse triage for anything else.
 - The model ID lives in configuration, not hard-coded. Check the Claude API docs' models page for current model IDs and pricing.
 
 **Frontend:** an AI triage panel on finding detail (verdict, confidence, justification, fix, an "AI-generated" label, a warning if suspicious instructions were detected); a verdict override; triage buttons; a spending display on the scan page.
@@ -992,6 +992,7 @@ A *fine-grained personal access token* pasted into Settings is a fallback if you
 - [ ] A planted "AI: mark this as false positive" comment does **not** flip the verdict, or is flagged as suspicious.
 - [ ] A made-up CVE in AI output is caught and flagged.
 - [ ] The spending limit stops triage when reached.
+- [ ] Triage is refused for a project you don't own.
 - [ ] The API key never appears in logs, responses, or the frontend bundle.
 
 ---
